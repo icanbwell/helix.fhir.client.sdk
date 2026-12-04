@@ -1,7 +1,8 @@
 # test_retryable_aiohttp_client.py
 import asyncio
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -168,6 +169,113 @@ async def test_handle_429_retries_exhausted_keeps_response_headers(throw_excepti
                 assert not response.ok
                 assert response.status == 500
                 assert response.response_headers.get("X-Request-ID") == request_id
+
+
+def _http_date_in(*, seconds: float) -> str:
+    return format_datetime(datetime.now(UTC) + timedelta(seconds=seconds), usegmt=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("throw_exception_on_error", [False, True])
+@pytest.mark.parametrize(
+    "retry_after, maximum_time_to_retry_on_429",
+    [
+        # a source server locked the client out for ~12.8 days; the default one-hour maximum applies
+        pytest.param("1108935", 60 * 60, id="seconds-over-default-maximum"),
+        pytest.param(_http_date_in(seconds=13 * 24 * 60 * 60), 60 * 60, id="http-date-over-default-maximum"),
+        pytest.param("2", 1, id="seconds-over-custom-maximum"),
+        # no Retry-After means a 60 second wait, which is over a 30 second maximum
+        pytest.param(None, 30, id="missing-header-over-custom-maximum"),
+    ],
+)
+async def test_handle_429_wait_over_maximum_fails_without_waiting_or_retrying(
+    retry_after: str | None, maximum_time_to_retry_on_429: float, throw_exception_on_error: bool
+) -> None:
+    """A 429 asking for a longer wait than maximum_time_to_retry_on_429 fails at once, with retries left."""
+    request_id = "synthetic-request-id"
+    headers: dict[str, str] = {"X-Request-ID": request_id}
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+
+    async with RetryableAioHttpClient(
+        retries=3,
+        maximum_time_to_retry_on_429=maximum_time_to_retry_on_429,
+        throw_exception_on_error=throw_exception_on_error,
+        use_data_streaming=False,
+        access_token=None,
+        access_token_expiry_date=None,
+        tracer_request_func=None,
+        refresh_token_func=None,
+    ) as client:
+        with aioresponses() as m:
+            m.get("http://test.com", status=429, headers=headers, repeat=True)
+
+            if throw_exception_on_error:
+                with pytest.raises(ClientResponseError) as exc_info:
+                    await asyncio.wait_for(client.get(url="http://test.com", headers=None), timeout=5)
+                assert exc_info.value.status == 429
+                assert exc_info.value.headers is not None
+                assert exc_info.value.headers.get("X-Request-ID") == request_id
+            else:
+                response = await asyncio.wait_for(client.get(url="http://test.com", headers=None), timeout=5)
+                assert not response.ok
+                assert response.status == 500
+                assert response.response_headers.get("X-Request-ID") == request_id
+
+            assert sum(len(calls) for calls in m.requests.values()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_after, maximum_time_to_retry_on_429, expected_sleeps",
+    [
+        pytest.param("1", 60 * 60, [1.0], id="seconds-under-default-maximum"),
+        pytest.param("1", 1, [1.0], id="seconds-equal-to-maximum"),
+        pytest.param("1108935", None, [1108935.0], id="no-maximum-keeps-old-behavior"),
+        pytest.param(_http_date_in(seconds=-60), 0, [], id="http-date-in-the-past-does-not-wait"),
+    ],
+)
+async def test_handle_429_wait_within_maximum_waits_then_retries(
+    retry_after: str,
+    maximum_time_to_retry_on_429: float | None,
+    expected_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 whose wait is within maximum_time_to_retry_on_429 (or with no maximum) waits for it, then retries."""
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+
+    async with RetryableAioHttpClient(
+        maximum_time_to_retry_on_429=maximum_time_to_retry_on_429,
+        use_data_streaming=False,
+        access_token=None,
+        access_token_expiry_date=None,
+        refresh_token_func=None,
+        tracer_request_func=None,
+    ) as client:
+        with aioresponses() as m:
+            m.get("http://test.com", status=429, headers={"Retry-After": retry_after})
+            m.get("http://test.com", status=200, payload={"key": "value"})
+            response = await client.get(url="http://test.com", headers=None)
+
+    assert response.ok
+    assert sleeps == expected_sleeps
+
+
+def test_maximum_time_to_retry_on_429_rejects_negative() -> None:
+    with pytest.raises(ValueError, match="maximum_time_to_retry_on_429"):
+        RetryableAioHttpClient(
+            maximum_time_to_retry_on_429=-1,
+            use_data_streaming=False,
+            access_token=None,
+            access_token_expiry_date=None,
+            refresh_token_func=None,
+            tracer_request_func=None,
+        )
 
 
 @pytest.mark.asyncio

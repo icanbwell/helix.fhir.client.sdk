@@ -204,6 +204,7 @@ class FhirMergeMixin(FhirClientProtocol):
                                     refresh_token_func=self._refresh_token_function,
                                     tracer_request_func=self._trace_request_function,
                                     retries=self._retry_count,
+                                    maximum_time_to_retry_on_429=self._maximum_time_to_retry_on_429,
                                     exclude_status_codes_from_retry=self._exclude_status_codes_from_retry,
                                     use_data_streaming=self._use_data_streaming,
                                     byte_identical_json=self._byte_identical_json,
