@@ -97,7 +97,7 @@ class FhirClientProtocol(Protocol):
     _additional_request_headers: dict[str, str]
     _accept_encoding: str
 
-    _maximum_time_to_retry_on_429: int
+    _maximum_time_to_retry_on_429: float | None
 
     _extra_context_to_return: dict[str, Any] | None
 

@@ -349,10 +349,14 @@ class RetryableAioHttpClient:
                                 and wait_seconds > self.maximum_time_to_retry_on_429
                             )
                             retry_after_text: str = str(response.headers.get("Retry-After", ""))
+                            # keep "Retry-After=<n>s" for numeric values: Groundcover queries extract it
+                            retry_after_log: str = (
+                                f"{retry_after_text}s" if retry_after_text.isnumeric() else retry_after_text
+                            )
                             if retry_after_exceeds_maximum:
                                 logger.warning(
                                     f"Received 429 (Too Many Requests) for {url}."
-                                    f" Retry-After={retry_after_text}: wait of {wait_seconds:.1f}s is longer than"
+                                    f" Retry-After={retry_after_log}: wait of {wait_seconds:.1f}s is longer than"
                                     f" maximum_time_to_retry_on_429={self.maximum_time_to_retry_on_429}s. Not retrying."
                                 )
                             if retry_attempts >= self.retries or retry_after_exceeds_maximum:
@@ -368,7 +372,7 @@ class RetryableAioHttpClient:
                             if wait_seconds > 0:
                                 logger.warning(
                                     f"Received 429 (Too Many Requests) for {url}."
-                                    f" Retry-After={retry_after_text}. Sleeping for {wait_seconds:.1f}s."
+                                    f" Retry-After={retry_after_log}. Sleeping for {wait_seconds:.1f}s."
                                 )
                                 await asyncio.sleep(wait_seconds)
                         elif response.status == 401 and self.refresh_token_func_async:

@@ -63,6 +63,7 @@ class FhirMergeMixin(FhirClientProtocol):
                     access_token=access_token,
                     caller_managed_session=self._fn_create_http_session is not None,
                     byte_identical_json=self._byte_identical_json,
+                    maximum_time_to_retry_on_429=self._maximum_time_to_retry_on_429,
                 )
                 resource_json_list_clean.append(resource_json)
             except FhirValidationException as e:
@@ -86,6 +87,7 @@ class FhirMergeMixin(FhirClientProtocol):
                         access_token=access_token1,
                         caller_managed_session=self._fn_create_http_session is not None,
                         byte_identical_json=self._byte_identical_json,
+                        maximum_time_to_retry_on_429=self._maximum_time_to_retry_on_429,
                     )
                     resource_json_list_clean.append(resource_json)
                 except FhirValidationException as e:

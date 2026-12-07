@@ -1,5 +1,7 @@
 # test_retryable_aiohttp_client.py
 import asyncio
+import logging
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -276,6 +278,53 @@ def test_maximum_time_to_retry_on_429_rejects_negative() -> None:
             refresh_token_func=None,
             tracer_request_func=None,
         )
+
+
+# the regex Groundcover queries use to pull the wait out of the 429 warning
+_GROUNDCOVER_RETRY_AFTER_REGEX = re.compile(r"Retry-After=(?P<ra>[0-9]+)s")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_after, expected_ra",
+    [
+        pytest.param("1108935", "1108935", id="seconds-over-maximum-not-retrying"),
+        pytest.param("1", "1", id="seconds-within-maximum-sleeping"),
+        pytest.param(_http_date_in(seconds=13 * 24 * 60 * 60), None, id="http-date-has-no-seconds-suffix"),
+    ],
+)
+async def test_handle_429_log_keeps_retry_after_seconds_format(
+    retry_after: str,
+    expected_ra: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The 429 warning keeps `Retry-After=<n>s` for a number of seconds, which Groundcover queries extract."""
+
+    async def no_sleep(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    caplog.set_level(logging.WARNING, logger=retryable_aiohttp_client.__name__)
+
+    async with RetryableAioHttpClient(
+        maximum_time_to_retry_on_429=60 * 60,
+        throw_exception_on_error=False,
+        use_data_streaming=False,
+        access_token=None,
+        access_token_expiry_date=None,
+        refresh_token_func=None,
+        tracer_request_func=None,
+    ) as client:
+        with aioresponses() as m:
+            m.get("http://test.com", status=429, headers={"Retry-After": retry_after})
+            m.get("http://test.com", status=200, payload={"key": "value"})
+            await client.get(url="http://test.com", headers=None)
+
+    warnings = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Received 429")]
+    assert len(warnings) == 1
+    match = _GROUNDCOVER_RETRY_AFTER_REGEX.search(warnings[0])
+    assert (match.group("ra") if match else None) == expected_ra
 
 
 @pytest.mark.asyncio
