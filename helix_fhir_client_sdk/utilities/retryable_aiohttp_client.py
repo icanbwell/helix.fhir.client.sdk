@@ -51,6 +51,7 @@ class RetryableAioHttpClient:
         log_all_url_results: bool = False,
         access_token: str | None,
         access_token_expiry_date: datetime | None,
+        maximum_time_to_retry_on_429: float | None = 60 * 60,
     ) -> None:
         """
         RetryableClient provides a way to make HTTP calls with automatic retry and automatic refreshing of access tokens.
@@ -87,6 +88,11 @@ class RetryableAioHttpClient:
         :param log_all_url_results: Whether to log all URL results
         :param access_token: Access token for authentication
         :param access_token_expiry_date: Expiry date of the access token
+        :param maximum_time_to_retry_on_429: Longest wait in seconds this client accepts from a 429 response before
+                                             retrying. A 429 whose wait (Retry-After) is longer fails right away,
+                                             like a 429 with no retry left, instead of holding the caller for as
+                                             long as the server asks (servers have sent waits of several days).
+                                             None means no limit. Default is one hour.
         """
         self.retries: int = retries
         if timeout_retries is not None and timeout_retries < 0:
@@ -117,6 +123,9 @@ class RetryableAioHttpClient:
         self.log_all_url_results: bool = log_all_url_results
         self.access_token: str | None = access_token
         self.access_token_expiry_date: datetime | None = access_token_expiry_date
+        if maximum_time_to_retry_on_429 is not None and maximum_time_to_retry_on_429 < 0:
+            raise ValueError(f"maximum_time_to_retry_on_429 must be 0 or greater, got {maximum_time_to_retry_on_429}")
+        self.maximum_time_to_retry_on_429: float | None = maximum_time_to_retry_on_429
 
     async def __aenter__(self) -> "RetryableAioHttpClient":
         self.session = self.fn_get_session()
@@ -191,6 +200,8 @@ class RetryableAioHttpClient:
     ) -> RetryableAioHttpResponse:
         retry_attempts: int = -1
         timeout_attempts: int = 0
+        # set when a 429 asks for a longer wait than maximum_time_to_retry_on_429: stop retrying
+        retry_after_exceeds_maximum: bool = False
         results_by_url: list[RetryableAioHttpUrlResult] = []
         access_token: str | None = self.access_token
         expiry_date: datetime | None = self.access_token_expiry_date
@@ -332,9 +343,25 @@ class RetryableAioHttpClient:
                                 retry_count=retry_attempts,
                             )
                         elif response.status == 429:
-                            if retry_attempts >= self.retries:
-                                # no retry is left, so do not wait for Retry-After; the exhausted-retry
-                                # handling below keeps the server's headers (e.g. X-Request-ID)
+                            wait_seconds: float = self._get_429_wait_seconds(response=response, full_url=url)
+                            retry_after_exceeds_maximum = (
+                                self.maximum_time_to_retry_on_429 is not None
+                                and wait_seconds > self.maximum_time_to_retry_on_429
+                            )
+                            retry_after_text: str = str(response.headers.get("Retry-After", ""))
+                            # keep "Retry-After=<n>s" for numeric values: Groundcover queries extract it
+                            retry_after_log: str = (
+                                f"{retry_after_text}s" if retry_after_text.isnumeric() else retry_after_text
+                            )
+                            if retry_after_exceeds_maximum:
+                                logger.warning(
+                                    f"Received 429 (Too Many Requests) for {url}."
+                                    f" Retry-After={retry_after_log}: wait of {wait_seconds:.1f}s is longer than"
+                                    f" maximum_time_to_retry_on_429={self.maximum_time_to_retry_on_429}s. Not retrying."
+                                )
+                            if retry_attempts >= self.retries or retry_after_exceeds_maximum:
+                                # no retry is left (or the wait is too long), so do not wait for Retry-After;
+                                # the exhausted-retry handling below keeps the server's headers (e.g. X-Request-ID)
                                 raise ClientResponseError(
                                     status=response.status,
                                     message="Too Many Requests",
@@ -342,7 +369,12 @@ class RetryableAioHttpClient:
                                     history=response.history,
                                     request_info=response.request_info,
                                 )
-                            await self._handle_429(response=response, full_url=url)
+                            if wait_seconds > 0:
+                                logger.warning(
+                                    f"Received 429 (Too Many Requests) for {url}."
+                                    f" Retry-After={retry_after_log}. Sleeping for {wait_seconds:.1f}s."
+                                )
+                                await asyncio.sleep(wait_seconds)
                         elif response.status == 401 and self.refresh_token_func_async:
                             # Call the token refresh function if status code is 401
                             refresh_token_result: RefreshTokenResult = await self.refresh_token_func_async(
@@ -421,8 +453,10 @@ class RetryableAioHttpClient:
                 # aiohttp's read and connect timeouts subclass TimeoutError
                 if isinstance(e, TimeoutError):
                     timeout_attempts += 1
-                if retry_attempts >= self.retries or (
-                    self.timeout_retries is not None and timeout_attempts > self.timeout_retries
+                if (
+                    retry_attempts >= self.retries
+                    or retry_after_exceeds_maximum
+                    or (self.timeout_retries is not None and timeout_attempts > self.timeout_retries)
                 ):
                     if self._throw_exception_on_error:
                         raise
@@ -527,48 +561,34 @@ class RetryableAioHttpClient:
         return await self.fetch(url=url, headers=headers, method="DELETE", **kwargs)
 
     @staticmethod
-    async def _handle_429(*, response: ClientResponse, full_url: str) -> None:
-        # https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/429
-        # read the Retry-After header
-        # https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After
+    def _get_429_wait_seconds(*, response: ClientResponse, full_url: str) -> float:
+        """
+        Returns how many seconds a 429 response asks the client to wait before retrying.
+
+        Reads the Retry-After header, either a number of seconds or an HTTP date
+        (https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After). A date already in the past
+        gives 0. A missing or unparseable header gives 60 seconds.
+        """
         retry_after_text: str = str(response.headers.get("Retry-After", ""))
-        if retry_after_text:
-            # noinspection PyBroadException
-            try:
-                if retry_after_text.isnumeric():  # it is a number of seconds
-                    wait_seconds = int(retry_after_text)
-                    logger.warning(
-                        f"Received 429 (Too Many Requests) for {full_url}."
-                        f" Retry-After={retry_after_text}s. Sleeping for {wait_seconds}s."
-                    )
-                    await asyncio.sleep(wait_seconds)
-                else:
-                    wait_till: datetime = datetime.strptime(retry_after_text, "%a, %d %b %Y %H:%M:%S GMT")
-                    # Ensure the parsed time is in UTC
-                    wait_till = wait_till.replace(tzinfo=UTC)
-
-                    # Calculate the time difference
-                    time_diff = (wait_till - datetime.now(UTC)).total_seconds()
-
-                    # If the time difference is positive, sleep for that amount of time
-                    if time_diff > 0:
-                        logger.warning(
-                            f"Received 429 (Too Many Requests) for {full_url}."
-                            f" Retry-After={retry_after_text}. Sleeping for {time_diff:.1f}s."
-                        )
-                        await asyncio.sleep(time_diff)
-                    else:
-                        logger.warning(
-                            f"Received 429 (Too Many Requests) for {full_url}."
-                            f" Retry-After={retry_after_text} is already in the past. Not sleeping."
-                        )
-            except Exception as e:
-                # if there was some exception, parsing the Retry-After header, sleep for 60 seconds
+        if not retry_after_text:
+            logger.warning(f"Received 429 (Too Many Requests) for {full_url}. No Retry-After header. Using 60s.")
+            return 60.0
+        # noinspection PyBroadException
+        try:
+            if retry_after_text.isnumeric():  # it is a number of seconds
+                return float(int(retry_after_text))
+            wait_till: datetime = datetime.strptime(retry_after_text, "%a, %d %b %Y %H:%M:%S GMT").replace(tzinfo=UTC)
+            time_diff: float = (wait_till - datetime.now(UTC)).total_seconds()
+            if time_diff <= 0:
                 logger.warning(
                     f"Received 429 (Too Many Requests) for {full_url}."
-                    f" Failed to parse Retry-After header ({retry_after_text!r}): {e}. Sleeping for 60s."
+                    f" Retry-After={retry_after_text} is already in the past. Not waiting."
                 )
-                await asyncio.sleep(60)
-        else:
-            logger.warning(f"Received 429 (Too Many Requests) for {full_url}. No Retry-After header. Sleeping for 60s.")
-            await asyncio.sleep(60)
+                return 0.0
+            return time_diff
+        except Exception as e:
+            logger.warning(
+                f"Received 429 (Too Many Requests) for {full_url}."
+                f" Failed to parse Retry-After header ({retry_after_text!r}): {e}. Using 60s."
+            )
+            return 60.0

@@ -1,7 +1,9 @@
 # test_async_fhir_validator.py
+import asyncio
+
 import aiohttp
 import pytest
-from aiohttp import ClientSession
+from aiohttp import ClientResponseError, ClientSession
 from aioresponses import aioresponses
 
 from helix_fhir_client_sdk.exceptions.fhir_validation_exception import (
@@ -88,3 +90,52 @@ async def test_validate_fhir_resource_server_error() -> None:
                     validation_server_url=validation_server_url,
                     access_token=access_token,
                 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "maximum_time_to_retry_on_429, expect_failure, expected_sleeps",
+    [
+        pytest.param(None, False, [2.0], id="no-maximum-waits-then-retries"),
+        pytest.param(1, True, [], id="wait-over-maximum-fails-without-waiting"),
+    ],
+)
+async def test_validate_fhir_resource_honours_maximum_time_to_retry_on_429(
+    maximum_time_to_retry_on_429: float | None,
+    expect_failure: bool,
+    expected_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The validator passes maximum_time_to_retry_on_429 to its retry client instead of using the default."""
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+    validate_url = "http://validation-server.com/Patient/$validate"
+
+    async with aiohttp.ClientSession() as session:
+        with aioresponses() as m:
+            m.post(validate_url, status=429, headers={"Retry-After": "2"})
+            m.post(validate_url, status=200, payload={"issue": []})
+
+            async def validate() -> None:
+                await AsyncFhirValidator.validate_fhir_resource(
+                    fn_get_session=lambda: session,
+                    json_data='{"resourceType": "Patient"}',
+                    resource_name="Patient",
+                    validation_server_url="http://validation-server.com",
+                    access_token=None,
+                    maximum_time_to_retry_on_429=maximum_time_to_retry_on_429,
+                )
+
+            if expect_failure:
+                # a 429 that is not retried reaches the caller as the retry client's error, as on main
+                with pytest.raises(ClientResponseError) as exc_info:
+                    await validate()
+                assert exc_info.value.status == 429
+            else:
+                await validate()
+
+    assert sleeps == expected_sleeps
