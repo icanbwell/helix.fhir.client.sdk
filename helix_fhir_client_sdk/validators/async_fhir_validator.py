@@ -24,6 +24,7 @@ class AsyncFhirValidator:
         validation_server_url: str,
         access_token: str | None,
         caller_managed_session: bool = False,
+        maximum_time_to_retry_on_429: float | None = 60 * 60,
     ) -> None:
         """
         Calls the validation server url to validate the given resource
@@ -34,6 +35,7 @@ class AsyncFhirValidator:
         :param validation_server_url: url to validation server
         :param access_token: access token to use
         :param caller_managed_session: if True, the caller is responsible for closing the session
+        :param maximum_time_to_retry_on_429: longest Retry-After wait (seconds) on a 429; None = no limit
         """
         # check each resource against the validation server
         headers = {"Content-Type": "application/fhir+json"}
@@ -50,6 +52,7 @@ class AsyncFhirValidator:
             access_token_expiry_date=None,
             refresh_token_func=None,
             tracer_request_func=None,
+            maximum_time_to_retry_on_429=maximum_time_to_retry_on_429,
         ) as client:
             validation_response: RetryableAioHttpResponse = await client.post(
                 url=full_validation_uri.url,

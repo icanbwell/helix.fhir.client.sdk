@@ -125,7 +125,7 @@ class FhirClient(
         self._additional_request_headers: dict[str, str] = {}
         self._accept_encoding: str = "gzip,deflate"
 
-        self._maximum_time_to_retry_on_429: int = 60 * 60
+        self._maximum_time_to_retry_on_429: float | None = 60 * 60
 
         self._extra_context_to_return: dict[str, Any] | None = None
 
@@ -306,7 +306,7 @@ class FhirClient(
         self._sort_fields = sort_fields
         return self
 
-    def maximum_time_to_retry_on_429(self, time_in_seconds: int) -> FhirClient:
+    def maximum_time_to_retry_on_429(self, time_in_seconds: float | None) -> FhirClient:
         self._maximum_time_to_retry_on_429 = time_in_seconds
         return self
 
