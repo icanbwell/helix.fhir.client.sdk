@@ -18,7 +18,17 @@ class FhirSenderException(Exception):
     """
 
     # variables of the FHIR client that carry resource ids or search values
-    _IDENTIFIER_VARIABLE_NAMES: frozenset[str] = frozenset({"_id", "_obj_id", "_additional_parameters", "_filters"})
+    _IDENTIFIER_VARIABLE_NAMES: frozenset[str] = frozenset(
+        {
+            "_id",
+            "_obj_id",
+            "_additional_parameters",
+            "_filters",
+            "_client_id",
+            "_action_payload",
+            "_extra_context_to_return",
+        }
+    )
     # variables of the FHIR client that hold request headers
     _HEADER_VARIABLE_NAMES: frozenset[str] = frozenset({"_additional_request_headers"})
 

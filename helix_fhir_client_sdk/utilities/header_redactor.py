@@ -8,12 +8,12 @@ class HeaderRedactor:
     """
 
     REDACTED: str = "[REDACTED]"
-    # a header whose name, in lowercase, contains one of these parts carries a credential, for example
+    # a header whose name, in lowercase without separators, contains one of these parts carries a credential, for example
     # Authorization, Cookie, X-Api-Key, X-Auth-Token, X-JWT-Assertion or X-IBM-Client-Id
     _CREDENTIAL_HEADER_NAME_PARTS: tuple[str, ...] = (
         "assertion",
         "auth",
-        "client-id",
+        "clientid",
         "cookie",
         "credential",
         "jwt",
@@ -32,8 +32,9 @@ class HeaderRedactor:
 
         :param name: the header name, in any case
         """
-        lowercase_name = name.lower()
-        return any(part in lowercase_name for part in cls._CREDENTIAL_HEADER_NAME_PARTS)
+        # "-", "_" and spaces are dropped so that Client-Id, client_id and ClientId all match
+        normalized_name = name.lower().replace("-", "").replace("_", "").replace(" ", "")
+        return any(part in normalized_name for part in cls._CREDENTIAL_HEADER_NAME_PARTS)
 
     @classmethod
     def redact(cls, *, headers: Mapping[str, str] | None) -> dict[str, str]:

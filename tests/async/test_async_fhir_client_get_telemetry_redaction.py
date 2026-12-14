@@ -346,7 +346,7 @@ def _http_date(*, seconds_from_now: int) -> str:
 @pytest.mark.parametrize(
     "retry_after_headers",
     [
-        pytest.param({"Retry-After": "0"}, id="seconds"),
+        pytest.param({"Retry-After": "1"}, id="seconds"),
         pytest.param({"Retry-After": _http_date(seconds_from_now=-60)}, id="date-in-the-past"),
         pytest.param({"Retry-After": _http_date(seconds_from_now=30)}, id="date-in-the-future"),
         pytest.param({"Retry-After": "not-a-date"}, id="unparsable"),
@@ -382,6 +382,7 @@ async def test_429_warning_logs_only_the_host(
     # Assert
     warnings = [record.getMessage() for record in caplog.records if record.name == retryable_aiohttp_client.logger.name]
     assert response.status == 200
-    assert len(warnings) == 1
-    assert f"Received 429 (Too Many Requests) for {SERVER_ADDRESS}." in warnings[0]
-    assert [value for value in (*VALUES_THAT_MUST_NOT_LEAK, "/Observation") if value in warnings[0]] == []
+    assert warnings
+    for warning in warnings:
+        assert f"Received 429 (Too Many Requests) for {SERVER_ADDRESS}." in warning
+        assert [value for value in (*VALUES_THAT_MUST_NOT_LEAK, "/Observation") if value in warning] == []

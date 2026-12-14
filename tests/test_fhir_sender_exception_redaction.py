@@ -106,6 +106,9 @@ def test_exception_with_a_url_that_urlsplit_rejects_keeps_the_original_error(url
         "X-Auth-Token",
         "X-JWT-Assertion",
         "X-IBM-Client-Id",
+        "client_id",
+        "ClientId",
+        "X_Client_ID",
     ],
 )
 def test_credential_header_is_redacted_when_the_exception_is_created(header_name: str) -> None:
@@ -171,6 +174,11 @@ def test_creating_the_exception_does_not_change_the_callers_headers_or_variables
         pytest.param({"_id": "patient-test-001"}, {"_id": REDACTED}, id="id"),
         pytest.param({"_id": ["patient-test-001", "patient-test-002"]}, {"_id": REDACTED}, id="id-list"),
         pytest.param({"_obj_id": "patient-test-001"}, {"_obj_id": REDACTED}, id="obj-id"),
+        pytest.param({"_client_id": "client-test-001"}, {"_client_id": REDACTED}, id="client-id"),
+        pytest.param({"_action_payload": {"id": "p-1"}}, {"_action_payload": REDACTED}, id="action-payload"),
+        pytest.param(
+            {"_extra_context_to_return": {"id": "p-1"}}, {"_extra_context_to_return": REDACTED}, id="extra-context"
+        ),
         pytest.param(
             {"_additional_parameters": ["patient=patient-test-001"]},
             {"_additional_parameters": REDACTED},
