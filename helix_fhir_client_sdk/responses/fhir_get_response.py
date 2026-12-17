@@ -149,8 +149,10 @@ class FhirGetResponse:
 
         if other_response.chunk_number and (other_response.chunk_number or 0) > (result.chunk_number or 0):
             result.chunk_number = other_response.chunk_number
+        # The merged next_url describes the state after the last page, so it must be cleared
+        # when the last page has no next link.
+        result.next_url = other_response.next_url
         if other_response.next_url:
-            result.next_url = other_response.next_url
             result.access_token = other_response.access_token
         result.cache_hits = (result.cache_hits or 0) + (other_response.cache_hits or 0)
 

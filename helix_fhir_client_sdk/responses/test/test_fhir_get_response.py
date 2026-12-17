@@ -355,3 +355,27 @@ class TestFhirGetResponseClass:
 
         assert isinstance(response_dict, dict)
         assert response_dict["request_id"] == "test-request-id"
+
+    @pytest.mark.parametrize(
+        "first_next, second_next, expected_next",
+        [
+            ("https://example.com/fhir?page=2", "https://example.com/fhir?page=3", "https://example.com/fhir?page=3"),
+            ("https://example.com/fhir?page=2", None, None),
+            (None, "https://example.com/fhir?page=2", "https://example.com/fhir?page=2"),
+            (None, None, None),
+        ],
+    )
+    def test_append_next_url_follows_last_page(
+        self,
+        sample_response_data: dict[str, Any],
+        first_next: str | None,
+        second_next: str | None,
+        expected_next: str | None,
+    ) -> None:
+        """The merged next_url is the last page's next link, including None."""
+        first = TestFhirGetResponse(**{**sample_response_data, "next_url": first_next})
+        second = TestFhirGetResponse(**{**sample_response_data, "next_url": second_next})
+
+        merged = first.append(second)
+
+        assert merged.next_url == expected_next
