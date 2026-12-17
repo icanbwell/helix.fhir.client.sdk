@@ -357,12 +357,19 @@ class TestFhirGetResponseClass:
         assert response_dict["request_id"] == "test-request-id"
 
     @pytest.mark.parametrize(
-        "first_next, second_next, expected_next",
+        "first_next, second_next, second_status, expected_next",
         [
-            ("https://example.com/fhir?page=2", "https://example.com/fhir?page=3", "https://example.com/fhir?page=3"),
-            ("https://example.com/fhir?page=2", None, None),
-            (None, "https://example.com/fhir?page=2", "https://example.com/fhir?page=2"),
-            (None, None, None),
+            (
+                "https://example.com/fhir?page=2",
+                "https://example.com/fhir?page=3",
+                200,
+                "https://example.com/fhir?page=3",
+            ),
+            ("https://example.com/fhir?page=2", None, 200, None),
+            (None, "https://example.com/fhir?page=2", 200, "https://example.com/fhir?page=2"),
+            (None, None, 200, None),
+            # a failed page has no next link; keep the earlier one so the gap stays visible
+            ("https://example.com/fhir?page=2", None, 500, "https://example.com/fhir?page=2"),
         ],
     )
     def test_append_next_url_follows_last_page(
@@ -370,11 +377,12 @@ class TestFhirGetResponseClass:
         sample_response_data: dict[str, Any],
         first_next: str | None,
         second_next: str | None,
+        second_status: int,
         expected_next: str | None,
     ) -> None:
-        """The merged next_url is the last page's next link, including None."""
+        """The merged next_url is the last successful page's next link, including None."""
         first = TestFhirGetResponse(**{**sample_response_data, "next_url": first_next})
-        second = TestFhirGetResponse(**{**sample_response_data, "next_url": second_next})
+        second = TestFhirGetResponse(**{**sample_response_data, "next_url": second_next, "status": second_status})
 
         merged = first.append(second)
 
