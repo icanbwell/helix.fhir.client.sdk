@@ -6,8 +6,8 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import async_timeout
-from aiohttp import ClientError, ClientResponse, ClientResponseError, ClientSession, ClientTimeout
-from multidict import MultiMapping
+from aiohttp import ClientError, ClientResponse, ClientResponseError, ClientSession, ClientTimeout, RequestInfo
+from multidict import CIMultiDict, CIMultiDictProxy, MultiMapping
 from opentelemetry import trace
 
 from helix_fhir_client_sdk.function_types import (
@@ -16,13 +16,16 @@ from helix_fhir_client_sdk.function_types import (
     TraceRequestFunction,
 )
 from helix_fhir_client_sdk.open_telemetry.attribute_names import FhirClientSdkOpenTelemetryAttributeNames
+from helix_fhir_client_sdk.open_telemetry.span_error_status import SpanErrorStatus
 from helix_fhir_client_sdk.open_telemetry.span_names import FhirClientSdkOpenTelemetrySpanNames
+from helix_fhir_client_sdk.utilities.header_redactor import HeaderRedactor
 from helix_fhir_client_sdk.utilities.retryable_aiohttp_response import (
     RetryableAioHttpResponse,
 )
 from helix_fhir_client_sdk.utilities.retryable_aiohttp_url_result import (
     RetryableAioHttpUrlResult,
 )
+from helix_fhir_client_sdk.utilities.url_redactor import UrlRedactor
 
 TRACER = trace.get_tracer(__name__)
 logger = logging.getLogger(__name__)
@@ -189,6 +192,26 @@ class RetryableAioHttpClient:
             result[k] = f"{result[k]},{v}" if k in result else str(v)
         return result
 
+    @staticmethod
+    def _redact_request_info(request_info: RequestInfo) -> RequestInfo:
+        """
+        Returns a copy of the request info in which the values of the credential headers are redacted
+        (see HeaderRedactor). The repr of ClientResponseError shows its request info, headers included.
+
+        :param request_info: the request info of a response
+        :return: the redacted copy
+        """
+        redacted_headers: CIMultiDict[str] = CIMultiDict(
+            (name, HeaderRedactor.REDACTED if HeaderRedactor.is_credential_header(name=name) else value)
+            for name, value in request_info.headers.items()
+        )
+        return RequestInfo(
+            url=request_info.url,
+            method=request_info.method,
+            headers=CIMultiDictProxy(redacted_headers),
+            real_url=request_info.real_url,
+        )
+
     async def fetch(
         self,
         *,
@@ -228,11 +251,26 @@ class RetryableAioHttpClient:
                     kwargs["timeout"] = self._with_sock_read(
                         timeout=self.session.timeout, sock_read=self.read_timeout_in_seconds
                     )
-                with TRACER.start_as_current_span(FhirClientSdkOpenTelemetrySpanNames.HTTP_GET) as span:
+                # aiohttp puts the full URL, with its query values, in its exception messages,
+                # so the span records only the type of an exception (see SpanErrorStatus)
+                with (
+                    TRACER.start_as_current_span(
+                        FhirClientSdkOpenTelemetrySpanNames.HTTP_GET,
+                        record_exception=False,
+                        set_status_on_exception=False,
+                    ) as span,
+                    SpanErrorStatus.on_exception(span=span),
+                ):
+                    # a URL template and the host only: the path and the query of the URL can
+                    # carry patient identifiers and tokens
                     span.set_attribute(
                         FhirClientSdkOpenTelemetryAttributeNames.URL,
-                        url,
+                        UrlRedactor.get_url_template(url=url),
                     )
+                    server_address: str | None = UrlRedactor.get_host(url=url)
+                    if server_address:
+                        span.set_attribute(FhirClientSdkOpenTelemetryAttributeNames.SERVER_ADDRESS, server_address)
+                    span.set_attribute(FhirClientSdkOpenTelemetryAttributeNames.ATTEMPT, retry_attempts + 1)
                     if resource_type:
                         span.set_attribute(
                             FhirClientSdkOpenTelemetryAttributeNames.RESOURCE,
@@ -244,6 +282,9 @@ class RetryableAioHttpClient:
                             method,
                             url,
                             **kwargs,
+                        )
+                        span.set_attribute(
+                            FhirClientSdkOpenTelemetryAttributeNames.HTTP_RESPONSE_STATUS_CODE, response.status
                         )
                         # Append the result to the list of results
                         if self.log_all_url_results:
@@ -355,7 +396,7 @@ class RetryableAioHttpClient:
                             )
                             if retry_after_exceeds_maximum:
                                 logger.warning(
-                                    f"Received 429 (Too Many Requests) for {url}."
+                                    f"Received 429 (Too Many Requests) for {UrlRedactor.get_host(url=url) or 'an unknown host'}."
                                     f" Retry-After={retry_after_log}: wait of {wait_seconds:.1f}s is longer than"
                                     f" maximum_time_to_retry_on_429={self.maximum_time_to_retry_on_429}s. Not retrying."
                                 )
@@ -367,11 +408,11 @@ class RetryableAioHttpClient:
                                     message="Too Many Requests",
                                     headers=response_headers_multi_mapping,
                                     history=response.history,
-                                    request_info=response.request_info,
+                                    request_info=self._redact_request_info(response.request_info),
                                 )
                             if wait_seconds > 0:
                                 logger.warning(
-                                    f"Received 429 (Too Many Requests) for {url}."
+                                    f"Received 429 (Too Many Requests) for {UrlRedactor.get_host(url=url) or 'an unknown host'}."
                                     f" Retry-After={retry_after_log}. Sleeping for {wait_seconds:.1f}s."
                                 )
                                 await asyncio.sleep(wait_seconds)
@@ -415,7 +456,7 @@ class RetryableAioHttpClient:
                                         message="Unauthorized",
                                         headers=response_headers_multi_mapping,
                                         history=response.history,
-                                        request_info=response.request_info,
+                                        request_info=self._redact_request_info(response.request_info),
                                     )
                                 await asyncio.sleep(self.backoff_factor * (2 ** (retry_attempts - 1)))
                         elif self.retry_status_codes and response.status in self.retry_status_codes:
@@ -424,7 +465,7 @@ class RetryableAioHttpClient:
                                 message="Retryable status code received",
                                 headers=response_headers_multi_mapping,
                                 history=response.history,
-                                request_info=response.request_info,
+                                request_info=self._redact_request_info(response.request_info),
                             )
                         else:
                             if self._throw_exception_on_error:
@@ -433,7 +474,7 @@ class RetryableAioHttpClient:
                                     message="Non-retryable status code received",
                                     headers=response_headers_multi_mapping,
                                     history=response.history,
-                                    request_info=response.request_info,
+                                    request_info=self._redact_request_info(response.request_info),
                                 )
                             else:
                                 return RetryableAioHttpResponse(
@@ -459,6 +500,15 @@ class RetryableAioHttpClient:
                     or (self.timeout_retries is not None and timeout_attempts > self.timeout_retries)
                 ):
                     if self._throw_exception_on_error:
+                        if isinstance(e, ClientResponseError):
+                            # aiohttp also raises these errors itself, with the request headers in their
+                            # request info: TooManyRedirects, ClientHttpProxyError, and any error status
+                            # when the session uses raise_for_status
+                            e.request_info = self._redact_request_info(e.request_info)
+                            e.args = tuple(
+                                self._redact_request_info(arg) if isinstance(arg, RequestInfo) else arg
+                                for arg in e.args
+                            )
                         raise
                     else:
                         # keep the server's headers (e.g. X-Request-ID) when the error came from an HTTP response
@@ -569,9 +619,11 @@ class RetryableAioHttpClient:
         (https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After). A date already in the past
         gives 0. A missing or unparseable header gives 60 seconds.
         """
+        # log only the host: the path and the query of the URL can carry patient identifiers and tokens
+        host: str = UrlRedactor.get_host(url=full_url) or "an unknown host"
         retry_after_text: str = str(response.headers.get("Retry-After", ""))
         if not retry_after_text:
-            logger.warning(f"Received 429 (Too Many Requests) for {full_url}. No Retry-After header. Using 60s.")
+            logger.warning(f"Received 429 (Too Many Requests) for {host}. No Retry-After header. Using 60s.")
             return 60.0
         # noinspection PyBroadException
         try:
@@ -581,14 +633,14 @@ class RetryableAioHttpClient:
             time_diff: float = (wait_till - datetime.now(UTC)).total_seconds()
             if time_diff <= 0:
                 logger.warning(
-                    f"Received 429 (Too Many Requests) for {full_url}."
+                    f"Received 429 (Too Many Requests) for {host}."
                     f" Retry-After={retry_after_text} is already in the past. Not waiting."
                 )
                 return 0.0
             return time_diff
         except Exception as e:
             logger.warning(
-                f"Received 429 (Too Many Requests) for {full_url}."
+                f"Received 429 (Too Many Requests) for {host}."
                 f" Failed to parse Retry-After header ({retry_after_text!r}): {e}. Using 60s."
             )
             return 60.0
